@@ -49,22 +49,17 @@ type reportSummary struct {
 	comp      string
 }
 
-// Sort modes
 const (
 	sortScore   = "score"
 	sortDate    = "date"
 	sortCompany = "company"
-	sortStatus  = "status"
 )
 
-// Filter modes
 const (
-	filterAll       = "all"
-	filterEvaluated = "evaluated"
-	filterApplied   = "applied"
-	filterInterview = "interview"
-	filterSkip      = "skip"
-	filterTop       = "top"
+	filterAll    = "all"
+	filterReview = "review"
+	filterActive = "active"
+	filterClosed = "closed"
 )
 
 type pipelineTab struct {
@@ -73,20 +68,15 @@ type pipelineTab struct {
 }
 
 var pipelineTabs = []pipelineTab{
-	{filterAll, "ALL"},
-	{filterEvaluated, "EVALUATED"},
-	{filterApplied, "APPLIED"},
-	{filterInterview, "INTERVIEW"},
-	{filterTop, "TOP \u22654"},
-	{filterSkip, "SKIP"},
+	{filterAll, "All"},
+	{filterReview, "Review"},
+	{filterActive, "Active"},
+	{filterClosed, "Closed"},
 }
 
-var sortCycle = []string{sortScore, sortDate, sortCompany, sortStatus}
+var sortCycle = []string{sortScore, sortDate, sortCompany}
 
 var statusOptions = []string{"Evaluated", "Applied", "Responded", "Interview", "Offer", "Rejected", "Discarded", "SKIP"}
-
-// statusGroupOrder defines display order for grouped view.
-var statusGroupOrder = []string{"interview", "offer", "responded", "applied", "evaluated", "skip", "rejected", "discarded"}
 
 // PipelineModel implements the career pipeline dashboard screen.
 type PipelineModel struct {
@@ -97,14 +87,12 @@ type PipelineModel struct {
 	scrollOffset  int
 	sortMode      string
 	activeTab     int
-	viewMode      string // "grouped" or "flat"
 	width, height int
 	theme         theme.Theme
 	careerOpsPath string
 	reportCache   map[string]reportSummary
-	// Status picker sub-state
-	statusPicker bool
-	statusCursor int
+	statusPicker  bool
+	statusCursor  int
 }
 
 // NewPipelineModel creates a new pipeline screen.
@@ -114,7 +102,6 @@ func NewPipelineModel(t theme.Theme, apps []model.CareerApplication, metrics mod
 		metrics:       metrics,
 		sortMode:      sortScore,
 		activeTab:     0,
-		viewMode:      "grouped",
 		width:         width,
 		height:        height,
 		theme:         t,
@@ -209,9 +196,8 @@ func (m PipelineModel) handleKey(msg tea.KeyMsg) (PipelineModel, tea.Cmd) {
 		}
 
 	case "s":
-		// Cycle sort mode
-		for i, s := range sortCycle {
-			if s == m.sortMode {
+		for i, mode := range sortCycle {
+			if mode == m.sortMode {
 				m.sortMode = sortCycle[(i+1)%len(sortCycle)]
 				break
 			}
@@ -219,8 +205,9 @@ func (m PipelineModel) handleKey(msg tea.KeyMsg) (PipelineModel, tea.Cmd) {
 		m.applyFilterAndSort()
 		m.cursor = 0
 		m.scrollOffset = 0
+		return m, m.loadCurrentReport()
 
-	case "f", "right":
+	case "f", "right", "tab":
 		m.activeTab++
 		if m.activeTab >= len(pipelineTabs) {
 			m.activeTab = 0
@@ -228,8 +215,9 @@ func (m PipelineModel) handleKey(msg tea.KeyMsg) (PipelineModel, tea.Cmd) {
 		m.applyFilterAndSort()
 		m.cursor = 0
 		m.scrollOffset = 0
+		return m, m.loadCurrentReport()
 
-	case "left":
+	case "left", "shift+tab":
 		m.activeTab--
 		if m.activeTab < 0 {
 			m.activeTab = len(pipelineTabs) - 1
@@ -237,18 +225,12 @@ func (m PipelineModel) handleKey(msg tea.KeyMsg) (PipelineModel, tea.Cmd) {
 		m.applyFilterAndSort()
 		m.cursor = 0
 		m.scrollOffset = 0
-
-	case "v":
-		if m.viewMode == "grouped" {
-			m.viewMode = "flat"
-		} else {
-			m.viewMode = "grouped"
-		}
+		return m, m.loadCurrentReport()
 
 	case "enter":
 		if app, ok := m.CurrentApp(); ok && app.ReportPath != "" {
 			fullPath := filepath.Join(m.careerOpsPath, app.ReportPath)
-			title := fmt.Sprintf("%s \u2014 %s", app.Company, app.Role)
+			title := fmt.Sprintf("%s - %s", app.Company, app.Role)
 			jobURL := app.JobURL
 			return m, func() tea.Msg {
 				return PipelineOpenReportMsg{Path: fullPath, Title: title, JobURL: jobURL}
@@ -268,12 +250,24 @@ func (m PipelineModel) handleKey(msg tea.KeyMsg) (PipelineModel, tea.Cmd) {
 			m.statusCursor = 0
 		}
 
+	case "home":
+		m.cursor = 0
+		m.scrollOffset = 0
+		return m, m.loadCurrentReport()
+
+	case "end":
+		if len(m.filtered) > 0 {
+			m.cursor = len(m.filtered) - 1
+			m.adjustScroll()
+			return m, m.loadCurrentReport()
+		}
+
 	case "pgdown", "ctrl+d":
-		m.scrollOffset += m.height / 2
+		m.scrollOffset += max(1, m.visibleBodyHeight()/2)
 		return m, nil
 
 	case "pgup", "ctrl+u":
-		m.scrollOffset -= m.height / 2
+		m.scrollOffset -= max(1, m.visibleBodyHeight()/2)
 		if m.scrollOffset < 0 {
 			m.scrollOffset = 0
 		}
@@ -334,31 +328,16 @@ func (m PipelineModel) loadCurrentReport() tea.Cmd {
 
 // applyFilterAndSort rebuilds the filtered list from apps.
 func (m *PipelineModel) applyFilterAndSort() {
-	var filtered []model.CareerApplication
+	filter := pipelineTabs[m.activeTab].filter
+	filtered := make([]model.CareerApplication, 0, len(m.apps))
 
-	currentFilter := pipelineTabs[m.activeTab].filter
 	for _, app := range m.apps {
-		norm := data.NormalizeStatus(app.Status)
-		switch currentFilter {
-		case filterAll:
+		if matchesFilter(app, filter) {
 			filtered = append(filtered, app)
-		case filterTop:
-			if app.Score >= 4.0 && norm != "no_aplicar" {
-				filtered = append(filtered, app)
-			}
-		default:
-			if norm == currentFilter {
-				filtered = append(filtered, app)
-			}
 		}
 	}
 
-	// Sort
 	switch m.sortMode {
-	case sortScore:
-		sort.SliceStable(filtered, func(i, j int) bool {
-			return filtered[i].Score > filtered[j].Score
-		})
 	case sortDate:
 		sort.SliceStable(filtered, func(i, j int) bool {
 			return filtered[i].Date > filtered[j].Date
@@ -367,119 +346,81 @@ func (m *PipelineModel) applyFilterAndSort() {
 		sort.SliceStable(filtered, func(i, j int) bool {
 			return strings.ToLower(filtered[i].Company) < strings.ToLower(filtered[j].Company)
 		})
-	case sortStatus:
+	default:
 		sort.SliceStable(filtered, func(i, j int) bool {
-			return data.StatusPriority(filtered[i].Status) < data.StatusPriority(filtered[j].Status)
-		})
-	}
-
-	// In grouped mode, always sort by status priority first, then by selected sort within groups
-	if m.viewMode == "grouped" {
-		sort.SliceStable(filtered, func(i, j int) bool {
-			pi := data.StatusPriority(filtered[i].Status)
-			pj := data.StatusPriority(filtered[j].Status)
-			if pi != pj {
-				return pi < pj
-			}
-			// Within same group, use selected sort
-			switch m.sortMode {
-			case sortScore:
-				return filtered[i].Score > filtered[j].Score
-			case sortDate:
+			if filtered[i].Score == filtered[j].Score {
 				return filtered[i].Date > filtered[j].Date
-			case sortCompany:
-				return strings.ToLower(filtered[i].Company) < strings.ToLower(filtered[j].Company)
-			default:
-				return filtered[i].Score > filtered[j].Score
 			}
+			return filtered[i].Score > filtered[j].Score
 		})
 	}
 
 	m.filtered = filtered
+	if m.cursor >= len(m.filtered) {
+		m.cursor = max(0, len(m.filtered)-1)
+	}
 }
 
 // adjustScroll updates scrollOffset so the cursor stays visible.
 func (m *PipelineModel) adjustScroll() {
-	availHeight := m.height - 12 // header + tabs(2) + metrics + sortbar + footer + preview
-	if availHeight < 5 {
-		availHeight = 5
-	}
-	line := m.cursorLineEstimate()
-	margin := 3
+	availHeight := m.visibleBodyHeight()
+	margin := 2
 
-	if line >= m.scrollOffset+availHeight-margin {
-		m.scrollOffset = line - availHeight + margin + 1
+	if m.cursor >= m.scrollOffset+availHeight-margin {
+		m.scrollOffset = m.cursor - availHeight + margin + 1
 	}
-	if line < m.scrollOffset+margin {
-		m.scrollOffset = line - margin
+	if m.cursor < m.scrollOffset+margin {
+		m.scrollOffset = m.cursor - margin
 	}
 	if m.scrollOffset < 0 {
 		m.scrollOffset = 0
 	}
 }
 
-func (m PipelineModel) cursorLineEstimate() int {
-	if m.viewMode != "grouped" {
-		return m.cursor
-	}
-	// Account for group headers
-	line := 0
-	prevStatus := ""
-	for i, app := range m.filtered {
-		norm := data.NormalizeStatus(app.Status)
-		if norm != prevStatus {
-			line++ // group header
-			prevStatus = norm
-		}
-		if i == m.cursor {
-			return line
-		}
-		line++
-	}
-	return line
-}
+func (m PipelineModel) visibleBodyHeight() int {
+	header := blockHeight(m.renderHeader())
+	filters := blockHeight(m.renderTabs())
+	summary := blockHeight(m.renderSummary())
+	details := blockHeight(m.renderDetails())
+	help := blockHeight(m.renderHelp())
 
-// -- View --
+	availHeight := m.height - header - filters - summary - details - help
+	if availHeight < 4 {
+		availHeight = 4
+	}
+	return availHeight
+}
 
 // View renders the pipeline screen.
 func (m PipelineModel) View() string {
 	header := m.renderHeader()
-	tabs := m.renderTabs()
-	metricsBar := m.renderMetrics()
-	sortBar := m.renderSortBar()
+	filters := m.renderTabs()
+	summary := m.renderSummary()
 	body := m.renderBody()
-	preview := m.renderPreview()
+	details := m.renderDetails()
 	help := m.renderHelp()
 
-	// Apply scroll to body
 	bodyLines := strings.Split(body, "\n")
 	if m.scrollOffset > 0 && m.scrollOffset < len(bodyLines) {
 		bodyLines = bodyLines[m.scrollOffset:]
 	}
 
-	// Calculate available height for body
-	previewLines := strings.Count(preview, "\n") + 1
-	availHeight := m.height - 7 - previewLines // header + tabs(2) + metrics + sortbar + help + preview
-	if availHeight < 3 {
-		availHeight = 3
-	}
+	availHeight := m.visibleBodyHeight()
 	if len(bodyLines) > availHeight {
 		bodyLines = bodyLines[:availHeight]
 	}
 	body = strings.Join(bodyLines, "\n")
 
-	// Status picker overlay
 	if m.statusPicker {
 		body = m.overlayStatusPicker(body)
 	}
 
 	return lipgloss.JoinVertical(lipgloss.Left,
 		header,
-		tabs,
-		metricsBar,
-		sortBar,
+		filters,
+		summary,
 		body,
-		preview,
+		details,
 		help,
 	)
 }
@@ -492,11 +433,8 @@ func (m PipelineModel) renderHeader() string {
 		Width(m.width).
 		Padding(0, 2)
 
-	right := lipgloss.NewStyle().Foreground(m.theme.Subtext)
-	avg := fmt.Sprintf("%.1f", m.metrics.AvgScore)
-	info := right.Render(fmt.Sprintf("%d offers | Avg %s/5", m.metrics.Total, avg))
-
-	title := lipgloss.NewStyle().Bold(true).Foreground(m.theme.Blue).Render("CAREER PIPELINE")
+	title := lipgloss.NewStyle().Bold(true).Foreground(m.theme.Blue).Render("Career Pipeline")
+	info := lipgloss.NewStyle().Foreground(m.theme.Subtext).Render(fmt.Sprintf("%d jobs", m.metrics.Total))
 	gap := m.width - lipgloss.Width(title) - lipgloss.Width(info) - 4
 	if gap < 1 {
 		gap = 1
@@ -507,237 +445,138 @@ func (m PipelineModel) renderHeader() string {
 
 func (m PipelineModel) renderTabs() string {
 	var tabs []string
-	var underParts []string
 
 	for i, tab := range pipelineTabs {
-		// Count items for this tab
-		count := m.countForFilter(tab.filter)
-		label := fmt.Sprintf(" %s (%d) ", tab.label, count)
+		label := fmt.Sprintf("%s %d", tab.label, m.countForFilter(tab.filter))
+		style := lipgloss.NewStyle().
+			Foreground(m.theme.Subtext).
+			Padding(0, 1)
 
 		if i == m.activeTab {
-			style := lipgloss.NewStyle().
+			style = style.
 				Bold(true).
-				Foreground(m.theme.Blue).
-				Padding(0, 0)
-			tabs = append(tabs, style.Render(label))
-			underParts = append(underParts, strings.Repeat("\u2501", lipgloss.Width(label)))
-		} else {
-			style := lipgloss.NewStyle().
-				Foreground(m.theme.Subtext).
-				Padding(0, 0)
-			tabs = append(tabs, style.Render(label))
-			underParts = append(underParts, strings.Repeat("\u2500", lipgloss.Width(label)))
+				Foreground(m.theme.Base).
+				Background(m.theme.Blue)
 		}
+
+		tabs = append(tabs, style.Render(label))
 	}
 
 	row := lipgloss.JoinHorizontal(lipgloss.Top, tabs...)
-	underline := lipgloss.NewStyle().Foreground(m.theme.Overlay).Render(strings.Join(underParts, ""))
-
-	padStyle := lipgloss.NewStyle().Padding(0, 1)
-	return padStyle.Render(row) + "\n" + padStyle.Render(underline)
+	return lipgloss.NewStyle().Padding(0, 2).Render(row)
 }
 
-func (m PipelineModel) countForFilter(filter string) int {
-	count := 0
-	for _, app := range m.apps {
-		norm := data.NormalizeStatus(app.Status)
-		switch filter {
-		case filterAll:
-			count++
-		case filterTop:
-			if app.Score >= 4.0 && norm != "no_aplicar" {
-				count++
-			}
-		default:
-			if norm == filter {
-				count++
-			}
-		}
-	}
-	return count
-}
-
-func (m PipelineModel) renderMetrics() string {
-	style := lipgloss.NewStyle().
-		Background(m.theme.Surface).
-		Width(m.width).
-		Padding(0, 2)
-
-	var parts []string
-	statusColors := m.statusColorMap()
-
-	for _, status := range statusGroupOrder {
-		count, ok := m.metrics.ByStatus[status]
-		if !ok || count == 0 {
-			continue
-		}
-		color := statusColors[status]
-		s := lipgloss.NewStyle().Foreground(color)
-		parts = append(parts, s.Render(fmt.Sprintf("%s:%d", statusLabel(status), count)))
-	}
-
-	return style.Render(strings.Join(parts, "  "))
-}
-
-func (m PipelineModel) renderSortBar() string {
+func (m PipelineModel) renderSummary() string {
 	style := lipgloss.NewStyle().
 		Foreground(m.theme.Subtext).
 		Width(m.width).
 		Padding(0, 2)
 
-	sortLabel := fmt.Sprintf("[Sort: %s]", m.sortMode)
-	viewLabel := fmt.Sprintf("[View: %s]", m.viewMode)
-	count := fmt.Sprintf("%d shown", len(m.filtered))
+	parts := []string{
+		fmt.Sprintf("Showing %d", len(m.filtered)),
+		fmt.Sprintf("Sort: %s", sortLabel(m.sortMode)),
+		fmt.Sprintf("Review %d", m.countForFilter(filterReview)),
+		fmt.Sprintf("Active %d", m.countForFilter(filterActive)),
+		fmt.Sprintf("Closed %d", m.countForFilter(filterClosed)),
+	}
 
-	return style.Render(fmt.Sprintf("%s  %s  %s", sortLabel, viewLabel, count))
+	return style.Render(strings.Join(parts, "   "))
 }
 
 func (m PipelineModel) renderBody() string {
 	if len(m.filtered) == 0 {
-		emptyStyle := lipgloss.NewStyle().
+		return lipgloss.NewStyle().
 			Foreground(m.theme.Subtext).
-			Padding(1, 2)
-		return emptyStyle.Render("No offers match this filter")
+			Padding(1, 2).
+			Render("No jobs in this section yet.")
 	}
 
-	var lines []string
-	prevStatus := ""
-	padStyle := lipgloss.NewStyle().Padding(0, 2)
-
+	lines := make([]string, 0, len(m.filtered))
 	for i, app := range m.filtered {
-		norm := data.NormalizeStatus(app.Status)
-
-		// Group header in grouped mode
-		if m.viewMode == "grouped" && norm != prevStatus {
-			count := m.countByNormStatus(norm)
-			headerStyle := lipgloss.NewStyle().
-				Bold(true).
-				Foreground(m.theme.Subtext)
-			lines = append(lines, padStyle.Render(
-				headerStyle.Render(fmt.Sprintf("\u2500\u2500 %s (%d) %s",
-					strings.ToUpper(statusLabel(norm)), count,
-					strings.Repeat("\u2500", max(0, m.width-30-len(statusLabel(norm)))))),
-			))
-			prevStatus = norm
-		}
-
-		selected := i == m.cursor
-		line := m.renderAppLine(app, selected)
-		lines = append(lines, line)
+		lines = append(lines, m.renderAppLine(app, i == m.cursor))
 	}
-
 	return strings.Join(lines, "\n")
 }
 
 func (m PipelineModel) renderAppLine(app model.CareerApplication, selected bool) string {
 	padStyle := lipgloss.NewStyle().Padding(0, 2)
+	status := statusLabel(data.NormalizeStatus(app.Status))
+	score := m.scoreStyle(app.Score).Render(fmt.Sprintf("%.1f", app.Score))
+	right := lipgloss.NewStyle().Foreground(m.theme.Subtext).Render(fmt.Sprintf("%s  %s", status, score))
 
-	// Column widths
-	scoreW := 5   // "4.5  "
-	companyW := 20
-	statusW := 12
-	compW := 14
-	// Role gets remaining space
-	roleW := m.width - scoreW - companyW - statusW - compW - 10
-	if roleW < 15 {
-		roleW = 15
+	leftWidth := m.width - lipgloss.Width(right) - 9
+	if leftWidth < 20 {
+		leftWidth = 20
 	}
 
-	// Score with color
-	scoreStyle := m.scoreStyle(app.Score)
-	score := scoreStyle.Render(fmt.Sprintf("%.1f", app.Score))
-
-	// Company (truncate)
-	company := app.Company
-	if len(company) > companyW {
-		company = company[:companyW-3] + "..."
-	}
-	companyStyle := lipgloss.NewStyle().Foreground(m.theme.Text).Width(companyW)
-
-	// Role (truncate)
-	role := app.Role
-	if len(role) > roleW {
-		role = role[:roleW-3] + "..."
-	}
-	roleStyle := lipgloss.NewStyle().Foreground(m.theme.Subtext).Width(roleW)
-
-	// Status with color -- fixed column
-	norm := data.NormalizeStatus(app.Status)
-	statusColor := m.statusColorMap()[norm]
-	statusStyle := lipgloss.NewStyle().Foreground(statusColor).Width(statusW)
-	statusText := statusStyle.Render(statusLabel(norm))
-
-	// Comp from report cache -- fixed column
-	compText := ""
-	if summary, ok := m.reportCache[app.ReportPath]; ok && summary.comp != "" {
-		comp := summary.comp
-		if len(comp) > compW-1 {
-			comp = comp[:compW-4] + "..."
-		}
-		compStyle := lipgloss.NewStyle().Foreground(m.theme.Yellow)
-		compText = compStyle.Render(comp)
-	}
-
-	line := fmt.Sprintf(" %s %s %s %s %s",
-		score,
-		companyStyle.Render(company),
-		roleStyle.Render(role),
-		statusText,
-		compText,
-	)
+	left := fmt.Sprintf("%s - %s", strings.TrimSpace(app.Company), strings.TrimSpace(app.Role))
+	leftStyle := lipgloss.NewStyle().Foreground(m.theme.Text).Width(leftWidth)
+	row := fmt.Sprintf("%s %s", leftStyle.Render(truncateRunes(left, leftWidth)), right)
 
 	if selected {
-		selStyle := lipgloss.NewStyle().
+		row = lipgloss.NewStyle().
 			Background(m.theme.Overlay).
-			Width(m.width - 4)
-		return padStyle.Render(selStyle.Render(line))
+			Bold(true).
+			Width(m.width - 4).
+			Render("> " + row)
+		return padStyle.Render(row)
 	}
-	return padStyle.Render(line)
+
+	row = lipgloss.NewStyle().
+		Foreground(m.theme.Subtext).
+		Width(m.width - 4).
+		Render("  " + row)
+	return padStyle.Render(row)
 }
 
-func (m PipelineModel) renderPreview() string {
+func (m PipelineModel) renderDetails() string {
 	app, ok := m.CurrentApp()
 	if !ok {
 		return ""
 	}
 
+	width := max(20, m.width-4)
 	padStyle := lipgloss.NewStyle().Padding(0, 2)
-	divider := lipgloss.NewStyle().Foreground(m.theme.Overlay)
+	divider := lipgloss.NewStyle().Foreground(m.theme.Overlay).Render(strings.Repeat("-", width))
+	titleStyle := lipgloss.NewStyle().Bold(true).Foreground(m.theme.Blue)
+	labelStyle := lipgloss.NewStyle().Bold(true).Foreground(m.theme.Text)
+	valueStyle := lipgloss.NewStyle().Foreground(m.theme.Subtext)
 
-	var lines []string
-	lines = append(lines, padStyle.Render(divider.Render(strings.Repeat("\u2500", m.width-4))))
+	lines := []string{
+		padStyle.Render(divider),
+		padStyle.Render(titleStyle.Render(truncateRunes(fmt.Sprintf("%s - %s", app.Company, app.Role), width))),
+	}
 
-	labelStyle := lipgloss.NewStyle().Foreground(m.theme.Sky).Bold(true)
-	valueStyle := lipgloss.NewStyle().Foreground(m.theme.Text)
-	dimStyle := lipgloss.NewStyle().Foreground(m.theme.Subtext)
+	metaParts := []string{
+		fmt.Sprintf("Status: %s", statusLabel(data.NormalizeStatus(app.Status))),
+		fmt.Sprintf("Score: %.1f/5", app.Score),
+	}
+	if app.Date != "" {
+		metaParts = append(metaParts, fmt.Sprintf("Date: %s", app.Date))
+	}
+	lines = append(lines, padStyle.Render(valueStyle.Render(truncateRunes(strings.Join(metaParts, "   "), width))))
 
-	// Check report cache
 	if summary, ok := m.reportCache[app.ReportPath]; ok {
 		if summary.archetype != "" {
-			lines = append(lines, padStyle.Render(
-				labelStyle.Render("Arquetipo: ")+valueStyle.Render(summary.archetype)))
+			lines = append(lines, padStyle.Render(labelStyle.Render("Role fit: ")+valueStyle.Render(truncateRunes(summary.archetype, width-10))))
 		}
 		if summary.tldr != "" {
-			lines = append(lines, padStyle.Render(
-				labelStyle.Render("TL;DR: ")+valueStyle.Render(summary.tldr)))
+			lines = append(lines, padStyle.Render(labelStyle.Render("Why it fits: ")+valueStyle.Render(truncateRunes(summary.tldr, width-13))))
 		}
+		infoParts := make([]string, 0, 2)
 		if summary.comp != "" {
-			lines = append(lines, padStyle.Render(
-				labelStyle.Render("Comp: ")+valueStyle.Render(summary.comp)))
+			infoParts = append(infoParts, fmt.Sprintf("Comp: %s", summary.comp))
 		}
 		if summary.remote != "" {
-			lines = append(lines, padStyle.Render(
-				labelStyle.Render("Remote: ")+valueStyle.Render(summary.remote)))
+			infoParts = append(infoParts, fmt.Sprintf("Remote: %s", summary.remote))
+		}
+		if len(infoParts) > 0 {
+			lines = append(lines, padStyle.Render(valueStyle.Render(truncateRunes(strings.Join(infoParts, "   "), width))))
 		}
 	} else if app.Notes != "" {
-		// Fallback: show notes
-		notes := app.Notes
-		if len(notes) > m.width-10 {
-			notes = notes[:m.width-13] + "..."
-		}
-		lines = append(lines, padStyle.Render(dimStyle.Render(notes)))
+		lines = append(lines, padStyle.Render(valueStyle.Render(truncateRunes(app.Notes, width))))
 	} else {
-		lines = append(lines, padStyle.Render(dimStyle.Render("Loading preview...")))
+		lines = append(lines, padStyle.Render(valueStyle.Render("Open the report for the full evaluation.")))
 	}
 
 	return strings.Join(lines, "\n")
@@ -748,68 +587,46 @@ func (m PipelineModel) renderHelp() string {
 		Foreground(m.theme.Subtext).
 		Background(m.theme.Surface).
 		Width(m.width).
-		Padding(0, 1)
-
-	keyStyle := lipgloss.NewStyle().Bold(true).Foreground(m.theme.Text)
-	descStyle := lipgloss.NewStyle().Foreground(m.theme.Subtext)
+		Padding(0, 2)
 
 	if m.statusPicker {
-		return style.Render(
-			keyStyle.Render("↑↓") + descStyle.Render(" navigate  ") +
-				keyStyle.Render("Enter") + descStyle.Render(" confirm  ") +
-				keyStyle.Render("Esc") + descStyle.Render(" cancel"))
+		return style.Render("Up/Down move   Enter save   Esc cancel")
 	}
 
-	brand := lipgloss.NewStyle().Foreground(m.theme.Overlay).Render("career-ops by santifer.io")
-
-	keys := keyStyle.Render("↑↓") + descStyle.Render(" nav  ") +
-		keyStyle.Render("←→") + descStyle.Render(" tabs  ") +
-		keyStyle.Render("s") + descStyle.Render(" sort  ") +
-		keyStyle.Render("Enter") + descStyle.Render(" report  ") +
-		keyStyle.Render("o") + descStyle.Render(" open URL  ") +
-		keyStyle.Render("c") + descStyle.Render(" change  ") +
-		keyStyle.Render("v") + descStyle.Render(" view  ") +
-		keyStyle.Render("Esc") + descStyle.Render(" quit")
-
-	gap := m.width - lipgloss.Width(keys) - lipgloss.Width(brand) - 2
-	if gap < 1 {
-		gap = 1
-	}
-
-	return style.Render(keys + strings.Repeat(" ", gap) + brand)
+	return style.Render("Up/Down move   Left/Right filters   S sort   Enter report   O job link   C status   Q quit")
 }
 
 func (m PipelineModel) overlayStatusPicker(body string) string {
-	// Render status picker inline at bottom of body
 	bodyLines := strings.Split(body, "\n")
 
-	pickerWidth := 30
+	pickerWidth := min(32, max(20, m.width-8))
 	padStyle := lipgloss.NewStyle().Padding(0, 2)
-	borderStyle := lipgloss.NewStyle().
-		Foreground(m.theme.Blue).
-		Bold(true)
+	titleStyle := lipgloss.NewStyle().Foreground(m.theme.Blue).Bold(true)
 
-	var picker []string
-	picker = append(picker, padStyle.Render(borderStyle.Render("Change status:")))
-
+	picker := []string{padStyle.Render(titleStyle.Render("Change status"))}
 	for i, opt := range statusOptions {
 		style := lipgloss.NewStyle().Foreground(m.theme.Text).Width(pickerWidth)
-		if i == m.statusCursor {
-			style = style.Background(m.theme.Overlay).Bold(true)
-		}
 		prefix := "  "
 		if i == m.statusCursor {
+			style = style.Background(m.theme.Overlay).Bold(true)
 			prefix = "> "
 		}
 		picker = append(picker, padStyle.Render(style.Render(prefix+opt)))
 	}
 
-	// Append picker to body
 	bodyLines = append(bodyLines, picker...)
 	return strings.Join(bodyLines, "\n")
 }
 
-// -- Helpers --
+func (m PipelineModel) countForFilter(filter string) int {
+	count := 0
+	for _, app := range m.apps {
+		if matchesFilter(app, filter) {
+			count++
+		}
+	}
+	return count
+}
 
 func (m PipelineModel) scoreStyle(score float64) lipgloss.Style {
 	switch {
@@ -824,27 +641,30 @@ func (m PipelineModel) scoreStyle(score float64) lipgloss.Style {
 	}
 }
 
-func (m PipelineModel) statusColorMap() map[string]lipgloss.Color {
-	return map[string]lipgloss.Color{
-		"interview": m.theme.Green,
-		"offer":     m.theme.Green,
-		"applied":   m.theme.Sky,
-		"responded": m.theme.Blue,
-		"evaluated": m.theme.Text,
-		"skip":      m.theme.Red,
-		"rejected":  m.theme.Subtext,
-		"discarded": m.theme.Subtext,
+func matchesFilter(app model.CareerApplication, filter string) bool {
+	norm := data.NormalizeStatus(app.Status)
+
+	switch filter {
+	case filterReview:
+		return norm == "evaluated"
+	case filterActive:
+		return norm == "applied" || norm == "responded" || norm == "interview" || norm == "offer"
+	case filterClosed:
+		return norm == "skip" || norm == "rejected" || norm == "discarded"
+	default:
+		return true
 	}
 }
 
-func (m PipelineModel) countByNormStatus(status string) int {
-	count := 0
-	for _, app := range m.filtered {
-		if data.NormalizeStatus(app.Status) == status {
-			count++
-		}
+func sortLabel(mode string) string {
+	switch mode {
+	case sortDate:
+		return "Recent"
+	case sortCompany:
+		return "Company"
+	default:
+		return "Best fit"
 	}
-	return count
 }
 
 func statusLabel(norm string) string {
@@ -858,7 +678,7 @@ func statusLabel(norm string) string {
 	case "applied":
 		return "Applied"
 	case "evaluated":
-		return "Evaluated"
+		return "Review"
 	case "skip":
 		return "Skip"
 	case "rejected":
@@ -868,4 +688,33 @@ func statusLabel(norm string) string {
 	default:
 		return norm
 	}
+}
+
+func truncateRunes(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+
+	runes := []rune(strings.TrimSpace(s))
+	if len(runes) <= width {
+		return string(runes)
+	}
+	if width <= 3 {
+		return string(runes[:width])
+	}
+	return string(runes[:width-3]) + "..."
+}
+
+func blockHeight(s string) int {
+	if s == "" {
+		return 0
+	}
+	return strings.Count(s, "\n") + 1
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

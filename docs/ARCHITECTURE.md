@@ -103,8 +103,8 @@ Scripts maintain data consistency:
 
 The `dashboard/` directory contains a standalone Go TUI application that visualizes the pipeline:
 
-- Filter tabs: All, Evaluada, Aplicado, Entrevista, Top >=4, No Aplicar
-- Sort modes: Score, Date, Company, Status
-- Grouped/flat view
-- Lazy-loaded report previews
+- Clear filters: All, Review, Active, Closed
+- Simple sorts: Best fit, Recent, Company
+- Single list view instead of grouped/flat modes
+- Selected-job detail panel with fit summary, comp, and remote notes
 - Inline status picker

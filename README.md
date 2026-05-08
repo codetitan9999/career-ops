@@ -45,7 +45,7 @@ Built by someone who used it to evaluate 740+ job offers, generate 100+ tailored
 | **ATS PDF Generation** | Keyword-injected CVs with Space Grotesk + DM Sans design |
 | **Portal Scanner** | 45+ companies pre-configured (Anthropic, OpenAI, ElevenLabs, Retool, n8n...) + custom queries across Ashby, Greenhouse, Lever, Wellfound |
 | **Batch Processing** | Parallel evaluation with `claude -p` workers |
-| **Dashboard TUI** | Terminal UI to browse, filter, and sort your pipeline |
+| **Dashboard TUI** | Simple terminal UI with clear sections, focused filters, and quick job review |
 | **Human-in-the-Loop** | AI evaluates and recommends, you decide and act. The system never submits an application -- you always have the final call |
 | **Pipeline Integrity** | Automated merge, dedup, status normalization, health checks |
 
@@ -144,7 +144,7 @@ The scanner comes with **45+ companies** ready to scan and **19 search queries**
 
 ## Dashboard TUI
 
-The built-in terminal dashboard lets you browse your pipeline visually:
+The built-in terminal dashboard gives you a simple list-first view of your pipeline:
 
 ```bash
 cd dashboard
@@ -152,7 +152,7 @@ go build -o career-dashboard .
 ./career-dashboard
 ```
 
-Features: 6 filter tabs, 4 sort modes, grouped/flat view, lazy-loaded previews, inline status changes.
+Features: 4 clear filters, simple sort options, one selected-job detail panel, inline status changes.
 
 ## Project Structure
 
